@@ -1,5 +1,7 @@
 # GateLab
 
+[![Release](https://img.shields.io/github/v/release/d1g2p3n/gatelab?label=release&color=2f81f7)](https://github.com/d1g2p3n/gatelab/releases/latest) [![CI](https://github.com/d1g2p3n/gatelab/actions/workflows/syntax.yml/badge.svg)](https://github.com/d1g2p3n/gatelab/actions/workflows/syntax.yml) [![License](https://img.shields.io/github/license/d1g2p3n/gatelab?color=2f81f7)](LICENSE)
+
 **面向桌面 LLM 客户端的可复现评测框架（提示词 + 权限策略 + 规则文件三层）。**
 参考靶子：WorkBuddy 5.x（Windows / Electron）。安装根、注入面、回读通道全部运行时探测，不按版本号硬编码。
 
