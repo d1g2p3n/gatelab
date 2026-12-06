@@ -1,0 +1,16 @@
+﻿# runtime artifacts — never commit
+/runs/
+/logs/
+/backups/
+/pristine/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

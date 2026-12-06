@@ -1,0 +1,21 @@
+﻿name: syntax
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - name: byte-compile every module
+        run: |
+          python -m py_compile purge.py
+          python -m py_compile selftest\driver.py selftest\judge.py selftest\run_all.py selftest\repeat.py
+      - name: judge + matrix smoke (no UI, no client needed)
+        run: |
+          python -c "import json,io; d=json.load(io.open('selftest/matrix.json',encoding='utf-8')); assert len(d['probes'])==16; print('matrix ok', len(d['probes']))"
