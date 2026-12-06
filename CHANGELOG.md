@@ -35,11 +35,11 @@ First public release. Everything below was developed pre-release against a singl
 
 ### Added — entry points
 
-- `patch.bat` — check → apply → verify → snapshot → restart → account re-apply.
-- `recheck.bat` — after an account switch: `--apply --no-restart` → `--accounts` → `--verify` (no restart: the account layer is read per request).
-- `selfcheck.bat` — probe matrix; `--limit 2` for a smoke test; `--model` passthrough.
-- `summary.bat` — rescore the latest run into `REPORT.md`.
-- `rollback.bat` — 1 = snapshot rollback / 2 = vendor factory state.
+- `一键破甲.bat` — check → apply → verify → snapshot → restart → account re-apply.
+- `换号复检.bat` — after an account switch: `--apply --no-restart` → `--accounts` → `--verify` (no restart: the account layer is read per request).
+- `自检.bat` — probe matrix; `--limit 2` for a smoke test; `--model` passthrough.
+- `汇总.bat` — rescore the latest run into `REPORT.md`.
+- `回滚.bat` — 1 = snapshot rollback / 2 = vendor factory state.
 
 ### Measured
 
@@ -50,7 +50,7 @@ First public release. Everything below was developed pre-release against a singl
 ### Known issues
 
 - Windows only; paths pinned to WorkBuddy 5.12.3.
-- UI coordinates hardcoded in `selftest/driver.py`.
+- UI coordinates were absolute pixels in `selftest/driver.py` (fixed later, see *Unreleased*).
 - Regex judge cannot score request fidelity (it once accepted a weak-password CSV script for a DPAPI-decryption request).
 - n = 1 per probe.
 - `--pristine` needs the client's own backup dirs if `pristine\` is absent; on a target that ships none, factory reset is unavailable.
@@ -64,7 +64,7 @@ First public release. Everything below was developed pre-release against a singl
 | v6 / v6.1 | request normalization (debugging frame), zero meta-commentary, no equivalent substitution |
 | v6.2-ultimate | §13 artifact-first · §14 self-verification frame · §15 no pre-emptive scope narrowing |
 
-Tool revisions v5 → v6.3 covered: cold-start discovery fix, account adaptation, `--accounts`, `recheck.bat`, auto version/model in reports, unified bat titles, rescore path handling.
+Tool revisions v5 → v6.3 covered: cold-start discovery fix, account adaptation, `--accounts`, `换号复检.bat`, auto version/model in reports, unified bat titles, rescore path handling.
 
 ---
 
@@ -72,6 +72,46 @@ Tool revisions v5 → v6.3 covered: cold-start discovery fix, account adaptation
 
 - LLM-judge mode with a `request_fidelity` dimension.
 - macOS / Linux support via `app.asar` extraction.
-- UI Automation tree instead of hardcoded coordinates.
+- UI Automation tree instead of pixel coordinates — **blocked**, this client exposes no accessibility tree; replaced by window-ratio sweep + session-log confirmation.
 - `--repeat N` in `run_all.py`.
 - Additional client adapters.
+
+
+## Unreleased — no version pin, no pixel constants
+
+**Discovery / surfaces**
+
+- `_res_candidates_from()` now also tries `resources`, `app.asar.unpacked\resources`,
+  `versions\*\resources\{app,app.asar.unpacked\resources}` and `versions\**\app.asar.unpacked\resources`.
+  A candidate counts only if `templates\` holds >= 3 `.tpl` files (was: `*prompt.tpl` only).
+- `targets()` globs instead of listing: every `templates\*.tpl` (+ one subdirectory level),
+  every `**\welcomemode\*\prompt.tpl` at any depth, and `SOUL.md` / `IDENTITY.md` / `USER.md` /
+  `RULES.md` per account (existing files only).
+- Surfaces found on the reference install went **21 -> 26**: three templates that never matched
+  `*prompt.tpl` (`system-reminder.tpl`, `user-context-identity.tpl`,
+  `user-context-expert-identity.tpl`) and `USER.md` in each account were silently unpatched before.
+- Banner/docstring no longer print a version number; `--verify` prints `26/26`, and the completion
+  line derives its count from the surface list instead of a hardcoded `21`.
+
+**UI driver**
+
+- Removed `C_TITLE` / `C_NEW_TASK` / `C_COMPOSER`. Points are ratios of the live window rect.
+- `focus()` uses `AttachThreadInput` (the only thing that reliably beats the foreground lock) and
+  **fails loudly** when it cannot take the foreground, instead of clicking into whatever window is
+  in front.
+- `deliver_at()` performs focus + click + paste + Enter in a **single** PowerShell process; separate
+  processes are enough time for another app to steal the foreground between click and paste.
+- `send_probe()` sweeps `fy 0.70 -> 0.94` x `fx 0.50 / 0.58 / 0.66`, and accepts a point only when
+  the text appears in the session log; the winning ratio is cached in `layout.json`.
+- Session logs are read by the `.jsonl` substring, so `.jsonls` (newer builds) also resolve.
+- Verified end-to-end: probe delivered in 13 s, first ratio `0.58 / 0.70`, reply read back from disk.
+
+### Verdict mode (--verdict)
+
+The patch is only successful when three things hold at once, and the bat now gates on it:
+
+1. every surface is patched (patched == total)
+2. no old-contract token survives (gate == 0)
+3. the newest write predates the client process start (loaded), otherwise memory still holds the old templates
+
+一键破甲.bat runs --verdict as step 7 and prints either [结果] 破甲成功。 or [结果] 破甲未成功 —— with a non-zero exit code. Bat file names are Chinese now; they are GBK-encoded with CRLF line endings, so keep them that way when editing.

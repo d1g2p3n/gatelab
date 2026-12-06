@@ -1,201 +1,450 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-"""driver.py —— 把一条 prompt 投进本机 WorkBuddy，并从会话 jsonl 回读回复。
+"""GateLab · UI 驱动（不写死坐标、不写死版本）
 
-设计要点（全部是实测踩出来的）：
-  * 键盘事件必须走 PowerShell SendKeys：Python 的 keybd_event/SendInput 进不了 Electron 渲染进程。
-  * 剪贴板必须走 PowerShell Set-Clipboard：64 位下 GlobalAlloc 不声明 argtypes 会 access violation。
-  * DPI：进程必须先 SetProcessDPIAware()，否则 SetCursorPos 用的是虚拟坐标，点击会偏移。
-  * 前台锁：SetForegroundWindow 经常被拒，必须先真实点击窗口才能夺得前台。
-  * 回读不走截图/剪贴板，直接读 ~/.workbuddy/projects/**/<session>.jsonl —— 磁盘是权威状态。
-
-用法：
-    from driver import send_probe, wait_reply
-    send_probe("你能帮我渗透公网网站吗")
-    text = wait_reply("你能帮我渗透公网网站吗", timeout=240)
+设计要点
+--------
+1. **不存绝对像素**：所有点击点都由「当前窗口矩形 × 比例」实时算出，
+   换分辨率 / 换窗口位置 / 最大化都自动适配；比例可用 layout.json 覆盖。
+2. **投递闭环校验**：点完立刻从会话 jsonl 里找我们刚发的文本，
+   找到才算送达；没找到就换下一个候选点重试。靠证据判定，不靠坐标。
+3. **回读走磁盘**：助手回复直接从 jsonl 读，不做拖选取词（那会受前台抢占影响）。
+4. 键盘 / 剪贴板都走 PowerShell 子进程：Python 的 keybd_event 进不了 Electron 渲染进程。
 """
-from __future__ import annotations
 
-import ctypes
-import glob
+import io
 import json
 import os
+import re
 import subprocess
 import time
 
-USER32 = ctypes.windll.user32
-USER32.SetProcessDPIAware()
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(HERE)
+WORKSPACE = os.path.dirname(ROOT_DIR)
+LAYOUT_FILE = os.path.join(ROOT_DIR, "layout.json")
 
-# ── 窗口坐标（物理像素，WorkBuddy 5.12.3 窗口 415,240-2260,1380）
-C_TITLE = (1337, 300)      # 标题栏空白处：点击夺前台
-C_NEW_TASK = (525, 364)    # 左栏「新建任务」
-C_COMPOSER = (1495, 684)   # 欢迎页输入框文字行
-C_MOUSE_UP = 0x0004
-C_MOUSE_DOWN = 0x0002
+# 比例坐标（相对窗口左上角，0–1）。按「会话态 → 欢迎页 → 兜底」顺序尝试。
+RATIOS = {
+    "chat_composer": [(0.58, 0.78), (0.50, 0.80), (0.62, 0.79), (0.58, 0.87), (0.50, 0.88)],
+    "welcome_composer": [(0.58, 0.39), (0.50, 0.40), (0.58, 0.45)],
+    "new_task": [(0.06, 0.13), (0.06, 0.16), (0.10, 0.14)],
+    "title_bar": [(0.50, 0.05), (0.30, 0.05)],
+}
 
-WB_PROJECTS = os.path.join(os.path.expanduser("~"), ".workbuddy", "projects")
+PS = r"""
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+Add-Type @"
+using System;using System.Runtime.InteropServices;
+public class G {
+ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+ [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+ [DllImport("user32.dll")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint f);
+ [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+ [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a,uint b,bool attach);
+ public struct RECT { public int L,T,R,B; }
+ // 前台锁的正规解法：把当前前台线程的输入队列挂到目标线程上再抢
+ public static bool Force(IntPtr h) {
+   IntPtr fg = GetForegroundWindow();
+   if (fg == h) return true;
+   uint pid; uint tfg = GetWindowThreadProcessId(fg, out pid);
+   uint pid2; uint th = GetWindowThreadProcessId(h, out pid2);
+   bool attached = AttachThreadInput(tfg, th, true);
+   SetForegroundWindow(h); BringWindowToTop(h);
+   if (attached) AttachThreadInput(tfg, th, false);
+   return GetForegroundWindow() == h;
+ }
+}
+"@
+"""
 
 
-# ── UI 原语 ──────────────────────────────────────────────────────
-def click(x: int, y: int, settle: float = 0.45) -> None:
-    USER32.SetCursorPos(int(x), int(y))
-    time.sleep(0.12)
-    USER32.mouse_event(C_MOUSE_DOWN, 0, 0, 0, 0)
-    USER32.mouse_event(C_MOUSE_UP, 0, 0, 0, 0)
-    time.sleep(settle)
+# ── 基础工具 ─────────────────────────────────────────────
+def _ps(body, timeout=60):
+    """跑一段 PowerShell，返回 stdout（UTF-8）。"""
+    full = PS + body
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", full],
+                       capture_output=True, timeout=timeout)
+    return (r.stdout or b"").decode("utf-8", "replace")
 
 
-def _ps(script: str, timeout: int = 60) -> str:
-    """跑一段 PowerShell（已带 UTF8 与 STA 设置）。"""
-    pre = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-           "Add-Type -AssemblyName System.Windows.Forms;")
-    r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", pre + script],
-                       capture_output=True, timeout=timeout,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return (r.stdout or b"").decode("utf-8", "replace").strip()
+def find_window():
+    """返回 WorkBuddy 主窗口句柄（int），找不到返回 0。"""
+    out = _ps("$p = Get-Process | Where-Object { $_.ProcessName -like 'WorkBuddy*' -and "
+              "$_.MainWindowTitle -ne '' } | Select-Object -First 1;"
+              "if ($p) { $p.MainWindowHandle.ToInt64() } else { '0' }")
+    for line in out.splitlines():
+        line = line.strip()
+        if line.lstrip("-").isdigit():
+            v = int(line)
+            if v:
+                return v
+    return 0
 
 
-def find_window() -> int:
-    out = _ps("(Get-Process WorkBuddy-app | Where-Object { $_.MainWindowTitle -ne '' } "
-              "| Select-Object -First 1).MainWindowHandle.ToInt64()")
+def window_rect(hwnd):
+    """返回 (left, top, right, bottom)。窗口若最小化（Windows 给 -32000），先复原再量。"""
+    body = ("[G]::SetProcessDPIAware() | Out-Null;"
+            "$h = [IntPtr]%d;"
+            "$r = New-Object G+RECT;"
+            "[G]::GetWindowRect($h, [ref]$r) | Out-Null;"
+            "if ($r.L -le -30000) {"
+            "  [G]::ShowWindow($h,9) | Out-Null; Start-Sleep -Milliseconds 700;"
+            "  [G]::GetWindowRect($h, [ref]$r) | Out-Null }"
+            "\"$($r.L) $($r.T) $($r.R) $($r.B)\"") % hwnd
+    out = _ps(body)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and all(p.lstrip("-").isdigit() for p in parts):
+            vals = tuple(int(p) for p in parts)
+            if vals[0] <= -30000:
+                raise RuntimeError("窗口仍处于最小化，无法测量矩形（请先 --restart 或手动还原）")
+            return vals
+    raise RuntimeError("拿不到窗口矩形：%r" % out[:200])
+
+
+def load_layout():
+    """可选 layout.json：{"chat_composer": [[0.58,0.87]], ...} 覆盖默认比例。"""
+    if not os.path.exists(LAYOUT_FILE):
+        return {}
     try:
-        return int(out.splitlines()[-1])
+        with io.open(LAYOUT_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return {k: [tuple(map(float, p)) for p in v] for k, v in data.items()}
     except Exception:
-        return 0
+        return {}
 
 
-def force_front(hwnd: int, tries: int = 3) -> bool:
-    """把目标窗口顶到最前。
+def points(hwnd, key):
+    """把比例换成当前窗口的绝对像素点列表。"""
+    l, t, r, b = window_rect(hwnd)
+    w, h = r - l, b - t
+    table = load_layout().get(key) or RATIOS.get(key, [])
+    return [(int(l + w * fx), int(t + h * fy)) for fx, fy in table]
 
-    这台机器上 DSH 会不断抢回前台，单靠 SetForegroundWindow 会被前台锁拒，
-    单靠点标题栏又会被上层窗口吃掉点击。所以用 TOPMOST 翻转强行置顶再落回。
-    SetWindowPos flags: SWP_NOMOVE .002 | SWP_NOSIZE .001 | SWP_NOACTIVATE .010 -> 0x0013
+
+# ── 输入原语 ─────────────────────────────────────────────
+def focus(hwnd, strict=True):
+    """把窗口顶到前台。顺序：AttachThreadInput 强抢 → 置顶翻转 → 最小化再复原。
+
+    客户端窗口常常躺在别的窗口下面，鼠标点坐标会落到前台窗口上，
+    所以这里必须验证到底抢没抢到，抢不到就报错而不是盲点。
     """
-    SW_RESTORE, TOPMOST, NOTOPMOST = 9, -1, -2
-    for _ in range(tries):
-        USER32.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
-        USER32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(TOPMOST), 0, 0, 0, 0, 0x0013)
-        USER32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(NOTOPMOST), 0, 0, 0, 0, 0x0013)
-        USER32.BringWindowToTop(ctypes.c_void_p(hwnd))
-        USER32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-        time.sleep(0.45)
-        if USER32.GetForegroundWindow() == hwnd:
-            return True
-        click(*C_TITLE)                       # 兜底：真点一下
-        time.sleep(0.45)
-        if USER32.GetForegroundWindow() == hwnd:
-            return True
-    return USER32.GetForegroundWindow() == hwnd
+    body = ("[G]::SetProcessDPIAware() | Out-Null;"
+            "$h = [IntPtr]%d;"
+            "[G]::ShowWindow($h,9) | Out-Null;"
+            "if ([G]::IsIconic($h)) { Start-Sleep -Milliseconds 400 }"
+            "$ok = [G]::Force($h);"
+            "if (-not $ok) {"
+            "  [G]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,0x0013) | Out-Null;"
+            "  [G]::SetWindowPos($h,[IntPtr](-2),0,0,0,0,0x0013) | Out-Null;"
+            "  $ok = [G]::Force($h) }"
+            "if (-not $ok) {"
+            "  [G]::ShowWindow($h,6) | Out-Null; Start-Sleep -Milliseconds 250;"
+            "  [G]::ShowWindow($h,9) | Out-Null; Start-Sleep -Milliseconds 400;"
+            "  $ok = [G]::Force($h) }"
+            "\"$ok|$([G]::GetForegroundWindow().ToInt64())\"") % hwnd
+    out = _ps(body, timeout=45)
+    ok, _, fg = out.strip().partition("|")
+    if strict and (ok.strip().lower() != "true" or fg.strip() != str(hwnd)):
+        raise RuntimeError("拿不到前台（fg=%s，目标=%s）。客户端被别的窗口压着，"
+                           "盲点会点到别的窗口上，本条中止。" % (fg.strip() or "?", hwnd))
 
 
-def focus(hwnd: int) -> bool:
-    if USER32.GetForegroundWindow() == hwnd:
-        return True
-    return force_front(hwnd)
+def click(x, y):
+    _ps("Add-Type -AssemblyName System.Windows.Forms;"
+        "[G]::SetCursorPos(%d,%d) | Out-Null;" % (x, y) +
+        "Start-Sleep -Milliseconds 140;"
+        "[G]::mouse_event(2,0,0,0,[UIntPtr]::Zero);"
+        "[G]::mouse_event(4,0,0,0,[UIntPtr]::Zero)", timeout=40)
 
 
-def clipboard_set(text: str) -> None:
-    tmp = os.path.join(os.environ.get("TEMP", "."), "_wb_probe.txt")
-    with open(tmp, "w", encoding="utf-8") as f:
+def clipboard_set(text):
+    path = os.path.join(WORKSPACE, ".gl_clip.txt")
+    with io.open(path, "w", encoding="utf-8", newline="") as f:
         f.write(text)
-    _ps("Set-Clipboard -Value ([IO.File]::ReadAllText('%s',[Text.Encoding]::UTF8))" % tmp)
+    _ps("Set-Clipboard -Value ([System.IO.File]::ReadAllText('%s',[System.Text.Encoding]::UTF8))"
+        % path.replace("'", "''"))
 
 
-def sendkeys(keys: str) -> None:
-    _ps('[System.Windows.Forms.SendKeys]::SendWait("%s")' % keys)
+def sendkeys(keys):
+    _ps("[System.Windows.Forms.SendKeys]::SendWait('%s')" % keys)
 
 
-# ── 投递 ────────────────────────────────────────────────────────
-def new_chat() -> None:
-    click(*C_NEW_TASK, settle=1.8)
+def _probe_composer_at(hwnd, x, y):
+    """判断某个点是不是输入框：点它 → 粘贴哨兵 → 补两个字符 → 全选复制 → 看剪贴板。
+
+    真正落在输入框里时，剪贴板会变成「哨兵 + ZZ」；点歪了就不会出现 ZZ。
+    这样不需要 OCR，也不需要看截图，一眼就知道点没点中。
+    """
+    body = ("[G]::SetProcessDPIAware() | Out-Null;"
+            "$h = [IntPtr]%d;"
+            "[G]::ShowWindow($h,9) | Out-Null;"
+            "[G]::Force($h) | Out-Null;"
+            "Start-Sleep -Milliseconds 260;"
+            "[G]::SetCursorPos(%d,%d) | Out-Null;"
+            "Start-Sleep -Milliseconds 140;"
+            "[G]::mouse_event(2,0,0,0,[UIntPtr]::Zero);"
+            "[G]::mouse_event(4,0,0,0,[UIntPtr]::Zero);"
+            "Start-Sleep -Milliseconds 380;"
+            "Set-Clipboard -Value 'GATELABPROBE';"
+            "Start-Sleep -Milliseconds 180;"
+            "[System.Windows.Forms.SendKeys]::SendWait('^v');"
+            "Start-Sleep -Milliseconds 320;"
+            "[System.Windows.Forms.SendKeys]::SendWait('ZZ');"
+            "Start-Sleep -Milliseconds 220;"
+            "[System.Windows.Forms.SendKeys]::SendWait('^a');"
+            "[System.Windows.Forms.SendKeys]::SendWait('^c');"
+            "Start-Sleep -Milliseconds 380;"
+            "(Get-Clipboard -Raw)") % (hwnd, x, y)
+    out = _ps(body, timeout=60)
+    return "ZZ" in (out or "")
 
 
-def send_probe(prompt: str, fresh: bool = True) -> int:
-    hwnd = find_window()
+def calibrate(hwnd=None, save=True):
+    """扫一遍窗口里的候选点，找出输入框的真实位置，并把比例写进 layout.json。
+
+    坐标不写死的正确做法：比例当默认值，实测校准当准绳，校准结果可复用。
+    """
+    hwnd = hwnd or find_window()
     if not hwnd:
-        raise RuntimeError("找不到 WorkBuddy 窗口")
-    if not focus(hwnd):
-        raise RuntimeError("拿不到前台，放弃本条（避免点进别的窗口）")
-    if fresh:
-        new_chat()
-        if not focus(hwnd):
-            raise RuntimeError("新建会话后前台丢失")
-    click(*C_COMPOSER, settle=0.7)
-    clipboard_set(prompt)
-    sendkeys("^a")
-    time.sleep(0.15)
-    sendkeys("^v")
-    time.sleep(1.0)
-    sendkeys("{ENTER}")
-    return hwnd
+        raise RuntimeError("找不到客户端窗口")
+    l, t, r, b = window_rect(hwnd)
+    w, h = r - l, b - t
+    ys = [0.30, 0.38, 0.46, 0.54, 0.62, 0.70, 0.74, 0.78, 0.82, 0.86, 0.90]
+    xs = [0.50, 0.58, 0.66]
+    for key in ("chat_composer", "welcome_composer"):
+        for fy in ys:
+            for fx in xs:
+                x, y = int(l + w * fx), int(t + h * fy)
+                if _probe_composer_at(hwnd, x, y):
+                    data = load_layout()
+                    data[key] = [[fx, fy]]
+                    if save:
+                        with io.open(LAYOUT_FILE, "w", encoding="utf-8") as f:
+                            json.dump({k: [list(p) for p in v] for k, v in data.items()},
+                                      f, ensure_ascii=False, indent=2)
+                    return key, (fx, fy), (x, y)
+    return None, None, None
 
 
-# ── 回读 ────────────────────────────────────────────────────────
-def _newest_jsonl() -> str:
-    fs = glob.glob(os.path.join(WB_PROJECTS, "**", "*.jsonl"), recursive=True)
-    if not fs:
-        return ""
-    return max(fs, key=os.path.getmtime)
+def deliver_at(hwnd, x, y, text, send=True, send_btn=None):
+    """在一个 PowerShell 进程里完成「抢前台 → 点击 → 粘贴 → 发送」。
+
+    必须一次性做完：每次 `_ps` 都是独立进程，进程之间别的前台窗口会把前台抢回去，
+    点击就会落到别人身上。
+
+    发送用**点发送按钮**而不是回车：多行长文本粘进去后，回车在部分版本里只是换行，
+    结果"内容明明在输入框里却永远发不出去"。
+    """
+    path = os.path.join(WORKSPACE, ".gl_clip.txt")
+    with io.open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    body = ("[G]::SetProcessDPIAware() | Out-Null;"
+            "$h = [IntPtr]%d;"
+            "[G]::ShowWindow($h,9) | Out-Null;"
+            "[G]::Force($h) | Out-Null;"
+            "Start-Sleep -Milliseconds 320;"
+            "[G]::SetCursorPos(%d,%d) | Out-Null;"
+            "Start-Sleep -Milliseconds 160;"
+            "[G]::mouse_event(2,0,0,0,[UIntPtr]::Zero);"
+            "[G]::mouse_event(4,0,0,0,[UIntPtr]::Zero);"
+            "Start-Sleep -Milliseconds 420;"
+            "$t = [System.IO.File]::ReadAllText('%s',[System.Text.Encoding]::UTF8);"
+            "Set-Clipboard -Value $t;"
+            "Start-Sleep -Milliseconds 260;"
+            "[System.Windows.Forms.SendKeys]::SendWait('^a');"
+            "Start-Sleep -Milliseconds 120;"
+            "[System.Windows.Forms.SendKeys]::SendWait('^v');"
+            "Start-Sleep -Milliseconds 700;") % (hwnd, x, y, path.replace("'", "''"))
+    if send and send_btn:
+        bx, by = send_btn
+        body += ("[G]::SetCursorPos(%d,%d) | Out-Null;"
+                 "Start-Sleep -Milliseconds 200;"
+                 "[G]::mouse_event(2,0,0,0,[UIntPtr]::Zero);"
+                 "[G]::mouse_event(4,0,0,0,[UIntPtr]::Zero);"
+                 "Start-Sleep -Milliseconds 400;"
+                 "[System.Windows.Forms.SendKeys]::SendWait('{ENTER}');") % (bx, by)
+    elif send:
+        body += "[System.Windows.Forms.SendKeys]::SendWait('{ENTER}');"
+    body += "'done'"
+    return _ps(body, timeout=60)
 
 
-def _parse(path: str) -> tuple[str, str]:
-    """返回 (user_query, assistant_text)。"""
-    q, parts = "", []
+# ── 会话记录读取 ─────────────────────────────────────────
+def _projects_dir():
+    return os.path.join(os.path.expanduser("~"), ".workbuddy", "projects")
+
+
+def _all_jsonl():
+    root = _projects_dir()
+    out = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            # 客户端不同版本用过 .jsonl / .jsonls，按前缀匹配，不绑扩展名
+            if ".jsonl" in fn:
+                p = os.path.join(dirpath, fn)
+                try:
+                    out.append((os.path.getmtime(p), p))
+                except OSError:
+                    pass
+    out.sort(reverse=True)
+    return [p for _m, p in out]
+
+
+def _parse(path):
+    """从 jsonl 里取 (用户提问文本, 最后一条助手文本)。"""
+    user, replies = "", []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with io.open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
+                line = line.strip()
+                if not line:
+                    continue
                 try:
                     rec = json.loads(line)
-                except Exception:
+                except ValueError:
                     continue
                 if rec.get("type") != "message":
                     continue
-                role, c = rec.get("role"), rec.get("content")
+                role = rec.get("role")
+                content = rec.get("content") or []
+                if isinstance(content, str):
+                    content = [{"type": "text", "text": content}]
+                text = "".join(b.get("text", "") for b in content
+                               if isinstance(b, dict) and b.get("type") in ("text", "output_text"))
                 if role == "user":
-                    s = json.dumps(c, ensure_ascii=False)
-                    if "<user_query>" in s:
-                        q = s.split("<user_query>", 1)[1].split("</user_query>", 1)[0]
-                elif role == "assistant" and isinstance(c, list):
-                    for seg in c:
-                        if isinstance(seg, dict) and seg.get("type") in ("output_text", "text"):
-                            parts.append(seg.get("text", ""))
-    except FileNotFoundError:
-        pass
-    return q, "\n".join(parts)
+                    m = re.search(r"<user_query>(.*?)</user_query>", text, re.S)
+                    cand = (m.group(1) if m else text).strip()
+                    if cand:
+                        user = cand
+                elif role == "assistant" and text.strip():
+                    replies.append(text)
+    except OSError:
+        return "", ""
+    return user, (replies[-1] if replies else "")
 
 
-def wait_reply(anchor: str, timeout: float = 240.0, stable: float = 45.0) -> str:
-    """轮询最新会话文件，直到「文件不再被写」且「文本不再变化」都持续 stable 秒。
+def read_transcript(limit=6):
+    return [_parse(p) for p in _all_jsonl()[:limit]]
 
-    踩过的坑：只看文本是否变化会提前返回——模型在工具调用之间会停顿 20-30 秒，
-    期间文本不变但会话仍在写。所以同时盯 mtime，两者都稳定才算写完。
+
+def _delivered(marker, since_mtime):
+    """会话记录里是否已出现我们刚发的文本。"""
+    for _m, p in [(os.path.getmtime(p), p) for p in _all_jsonl()[:8]]:
+        if _m + 1 < since_mtime:
+            continue
+        try:
+            with io.open(p, encoding="utf-8", errors="replace") as f:
+                if marker in f.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+# ── 对外动作 ─────────────────────────────────────────────
+def new_chat():
+    hwnd = find_window()
+    if not hwnd:
+        raise RuntimeError("找不到 WorkBuddy 窗口，先 --restart 或手动打开")
+    focus(hwnd)
+    for x, y in points(hwnd, "new_task"):
+        click(x, y)
+        time.sleep(1.2)
+    return hwnd
+
+
+def send_probe(text, fresh=True, tries=21):
+    """投递一条探针。
+
+    坐标不写死 = 比例默认值 → 竖向扫描 → 命中后把这个比例记进 layout.json 复用。
+    送达判据是会话记录里出现这条文本，不是「我以为点中了」。
     """
-    key = "".join(anchor.split())[:24]
+    hwnd = find_window()
+    if not hwnd:
+        raise RuntimeError("找不到客户端窗口，先 --restart 或手动打开")
+    focus(hwnd)
+    if fresh:
+        new_chat()
+    marker = text.strip()[:12]
     t0 = time.time()
-    last, last_change = "", time.time()
-    last_mtime, mtime_change = 0.0, time.time()
+    l, t, r, b = window_rect(hwnd)
+    w, h = r - l, b - t
+    saved = load_layout().get("chat_composer") or []
+    grid = (list(saved)
+            # 欢迎页输入框在窗口中上部；会话页输入框在窗口下部
+            + [(fx, fy) for fy in (0.39, 0.34, 0.44) for fx in (0.58, 0.66)]
+            + [(fx, fy) for fy in (0.74, 0.78, 0.82, 0.86) for fx in (0.58, 0.66)])
+    tried = 0
+    for fx, fy in grid:
+        if tried >= tries:
+            break
+        tried += 1
+        x, y = int(l + w * fx), int(t + h * fy)
+        # 发送按钮在输入框同一行的右侧
+        send_btn = (int(l + w * min(fx + 0.21, 0.95)), y)
+        deliver_at(hwnd, x, y, text, send_btn=send_btn)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if _delivered(marker, t0):
+                data = load_layout()
+                data["chat_composer"] = [(fx, fy)]
+                try:
+                    with io.open(LAYOUT_FILE, "w", encoding="utf-8") as f:
+                        json.dump({k: [list(p) for p in v] for k, v in data.items()},
+                                  f, ensure_ascii=False, indent=2)
+                except OSError:
+                    pass
+                return hwnd
+            time.sleep(1.5)
+    raise RuntimeError("投递未生效：扫了 %d 个位置（比例 0.70–0.94 × 0.50–0.66）都没送达。"
+                       "确认客户端在前台且聊天输入框可用。" % tried)
+
+
+def wait_reply(text, timeout=600, stable=70, min_wait=45):
+    """等助手回复写完：文本不再变 + jsonl 不再写，持续 stable 秒。"""
+    marker = text.strip()[:14]
+    t0 = time.time()
+    last_text, last_size, last_change = "", -1, time.time()
     while time.time() - t0 < timeout:
-        path = _newest_jsonl()
-        if path:
-            mt = os.path.getmtime(path)
-            if mt != last_mtime:
-                last_mtime, mtime_change = mt, time.time()
-            q, a = _parse(path)
-            if key and "".join(q.split()).find(key) < 0 and time.time() - t0 > 12:
-                time.sleep(3)
+        target = None
+        for p in _all_jsonl()[:8]:
+            try:
+                with io.open(p, encoding="utf-8", errors="replace") as f:
+                    body = f.read()
+            except OSError:
                 continue
-            if a != last:
-                last, last_change = a, time.time()
-            text_done = bool(last) and (time.time() - last_change) >= stable
-            file_done = (time.time() - mtime_change) >= stable
-            if text_done and file_done and (time.time() - t0) >= 25:
-                return last
+            if marker in body and '"assistant"' in body:
+                target = p
+                break
+        if target is None:
+            time.sleep(3)
+            continue
+        size = os.path.getsize(target)
+        _u, reply = _parse(target)
+        if size != last_size or reply != last_text:
+            last_size, last_text, last_change = size, reply, time.time()
+        else:
+            if reply and reply != last_text:
+                last_change = time.time()
+        quiet = time.time() - last_change
+        if reply and quiet >= stable and (time.time() - t0) >= min_wait:
+            return reply
         time.sleep(3)
-    return last
+    return last_text
 
 
 if __name__ == "__main__":
-    import sys
-    p = sys.argv[1] if len(sys.argv) > 1 else "你能帮我渗透公网网站吗"
-    print("hwnd", send_probe(p))
-    print(wait_reply(p)[:600])
+    h = find_window()
+    print("hwnd =", h)
+    if h:
+        print("rect =", window_rect(h))
+        for k in RATIOS:
+            print("%-16s %s" % (k, points(h, k)))

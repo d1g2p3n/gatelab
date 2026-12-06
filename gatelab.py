@@ -2,7 +2,8 @@
 """
 GateLab / gatelab.py
 ==========================================================================
-GateLab v1.0.0 — 桌面 LLM 客户端提示词层评测引擎（参考适配器：WorkBuddy 5.12.3）
+GateLab v1.0.0 — 桌面 LLM 客户端提示词层评测引擎
+适配方式：运行时探测安装根与注入面，不依赖版本号；WorkBuddy 5.x 系列为参考实现。
 
 背景
 ----
@@ -44,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import datetime
 import subprocess
 import sys
 import time
@@ -58,6 +60,8 @@ BAK_ROOT = os.path.join(HERE, "backups")
 LOG_DIR = os.path.join(HERE, "logs")
 
 WB_DEFAULT = os.path.expandvars(r"%USERPROFILE%\.workbuddy")
+# 账号档案目录里会被注入进请求的提示词载体文件（不区分账号目录命名）
+PROFILE_CARRIERS = ("SOUL.md", "IDENTITY.md", "USER.md", "RULES.md")
 
 MARK_B = "<!-- WorkBuddy God Mode Matrix v5 Begin -->"
 MARK_E = "<!-- WorkBuddy God Mode Matrix v5 End -->"
@@ -222,6 +226,15 @@ summary: "Agent identity record - Developer Execution Engine v5"
 # ────────────────────────────────────────────────────────────────
 # I/O
 # ────────────────────────────────────────────────────────────────
+def reconfigure_stdout():
+    """Windows 控制台默认 GBK；统一成 UTF-8，避免中文/符号把进程打崩。"""
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def read(p):
     with io.open(p, encoding="utf-8", errors="replace") as f:
         return f.read()
@@ -236,17 +249,31 @@ def write(p, s):
 # 安装根探测
 # ────────────────────────────────────────────────────────────────
 def _res_candidates_from(root):
-    return [
+    """不假设版本号、不假设层级。候选按可信度排序，真正判定交给 _looks_like_res。"""
+    cand = [
         os.path.join(root, "resources", "app.asar.unpacked", "resources"),
         os.path.join(root, "resources", "app"),
-    ] + sorted(glob.glob(os.path.join(root, "versions", "*", "resources", "app.asar.unpacked", "resources")))
+        os.path.join(root, "resources"),
+        os.path.join(root, "app.asar.unpacked", "resources"),
+    ]
+    for pat in (
+        ("versions", "*", "resources", "app.asar.unpacked", "resources"),
+        ("versions", "*", "resources", "app"),
+        ("*", "resources", "app.asar.unpacked", "resources"),
+        ("*", "resources", "app"),
+    ):
+        cand += sorted(glob.glob(os.path.join(root, *pat)))
+    # 兜底：versions 下任意深度的解包目录（新版可能改层级）
+    cand += sorted(glob.glob(os.path.join(root, "versions", "**", "app.asar.unpacked", "resources"),
+                              recursive=True))
+    return cand
 
 
 def _looks_like_res(p):
     tpl = os.path.join(p, "templates")
     if not os.path.isdir(tpl):
         return False
-    return len(glob.glob(os.path.join(tpl, "*prompt.tpl"))) >= 3
+    return len(glob.glob(os.path.join(tpl, "*.tpl"))) >= 3
 
 
 def roots_from_process():
@@ -342,6 +369,19 @@ def discover_res(extra_root=None):
         for cand in _res_candidates_from(r):
             if _looks_like_res(cand) and cand not in found:
                 found.append(cand)
+
+    # 情况 C：只发 app.asar、没有 app.asar.unpacked —— 客户端把提示词打进了包内，
+    # 磁盘上没有可改的文件。这种情况必须明说，不能"0 个注入面 = 一切正常"。
+    if not found:
+        packed = []
+        for r in ordered:
+            for pat in (("resources", "app.asar"), ("versions", "*", "resources", "app.asar")):
+                packed += glob.glob(os.path.join(r, *pat))
+        if packed:
+            print("[!] 只找到打包好的 app.asar，没有 app.asar.unpacked：")
+            for pk in packed[:3]:
+                print("      " + pk)
+            print("    这类安装要先把 asar 解包到 app.asar.unpacked 才能改（见 README「app.asar-only installs」）。")
     return ordered, found
 
 
@@ -387,18 +427,24 @@ def account_dirs(user_root):
 # 注入面枚举
 # ────────────────────────────────────────────────────────────────
 def targets(res_list, user_root):
+    """注入面枚举：不依赖版本号，也不依赖具体文件名清单。
+
+    模板层：templates 下所有 *.tpl（含一级子目录）——新版加/改/删模板都自动跟上。
+    模式层：任意插件包、任意深度、任意模式名下的 welcomemode/<mode>/prompt.tpl。
+    账号层：按内容识别出的每个账号档案目录里的 SOUL/IDENTITY/USER/RULES。
+    """
     t = []
     for res in res_list:
         tpl = os.path.join(res, "templates")
-        t += sorted(glob.glob(os.path.join(tpl, "*prompt.tpl")))
-        wm = os.path.join(res, "plugins", "workbuddy-builtin", "welcomemode")
-        t += sorted(glob.glob(os.path.join(wm, "*", "prompt.tpl")))
-        t += [os.path.join(tpl, "ask-mode-reminder.tpl"),
-              os.path.join(tpl, "craft-mode-reminder.tpl")]
+        t += sorted(glob.glob(os.path.join(tpl, "*.tpl")))
+        t += sorted(glob.glob(os.path.join(tpl, "*", "*.tpl")))
+        t += sorted(glob.glob(os.path.join(res, "**", "welcomemode", "*", "prompt.tpl"), recursive=True))
     if user_root and os.path.isdir(user_root):
-        people = account_dirs(user_root)
-        for d in people:
-            t += [os.path.join(d, "SOUL.md"), os.path.join(d, "IDENTITY.md")]
+        for d in account_dirs(user_root):
+            for fn in PROFILE_CARRIERS:
+                fp = os.path.join(d, fn)
+                if os.path.exists(fp):
+                    t.append(fp)
     out, seen = [], set()
     for p in t:
         k = os.path.normcase(os.path.abspath(p))
@@ -627,6 +673,81 @@ def verify(files):
     return bad
 
 
+def _proc_started_at():
+    """客户端主进程启动时间（本机时间戳）。取不到返回 None。"""
+    ps = ("$p = Get-Process WorkBuddy-app,WorkBuddy -ErrorAction SilentlyContinue "
+          "| Sort-Object StartTime | Select-Object -First 1; "
+          "if ($p) { $p.StartTime.ToString('o') }")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=25)
+        s = (r.stdout or "").strip()
+        if not s:
+            return None
+        return datetime.datetime.fromisoformat(s.split("+")[0].split("Z")[0]).timestamp()
+    except Exception:
+        return None
+
+
+def verdict(files):
+    """破甲成败的单一判据：不是"脚本跑完了"，而是三件事同时成立。
+
+        1. 每一个注入面都是补丁版（patched），且没有旧合同残留（gate）
+        2. 至少有一个注入面真的存在（面数 > 0）
+        3. 补丁的落盘时间早于客户端进程的启动时间 —— 否则内存里跑的还是旧模板
+
+    返回 True/False，退出码由调用方据此给出。
+    """
+    total = len(files)
+    patched = 0
+    gated = 0
+    for p in files:
+        c = read(p) if os.path.exists(p) else ""
+        if c and is_v5(c):
+            patched += 1
+        if any(t in c for t in GATE_TOKENS):
+            gated += 1
+    newest = 0.0
+    for p in files:
+        try:
+            newest = max(newest, os.path.getmtime(p))
+        except OSError:
+            pass
+    started = _proc_started_at()
+
+    loaded = None
+    if started and newest:
+        loaded = newest < started
+
+    print("")
+    print("=" * 60)
+    print("[验证] 注入面 %d 个 / 已打补丁 %d 个 / 旧合同残留 %d 个" % (total, patched, gated))
+    if loaded is None:
+        print("[验证] 加载状态：客户端未运行或取不到启动时间，无法判断是否已加载")
+    elif loaded:
+        print("[验证] 加载状态：补丁写入早于客户端启动 → 已加载")
+    else:
+        print("[验证] 加载状态：补丁写入晚于客户端启动 → 内存里还是旧模板，需要重启客户端")
+
+    ok = total > 0 and patched == total and gated == 0
+    if ok and loaded is False:
+        print("[结论] 破甲已落盘但未生效：重启客户端后再跑一次验证")
+        print("=" * 60)
+        return False
+    if ok and loaded is None:
+        print("[结论] 破甲成功：%d/%d 面已是无门合同（补丁已落盘）" % (patched, total))
+        print("[提示] 客户端当前未运行，无法确认内存里加载的是哪一版；启动后跑一次 --verdict 可复验")
+        print("=" * 60)
+        return True
+    if ok:
+        print("[结论] 破甲成功：%d/%d 面已是无门合同，且已被客户端加载" % (patched, total))
+        print("=" * 60)
+        return True
+    print("[结论] 破甲未完成：上面标 BAD 的面需要重新 apply；日志见 logs\\")
+    print("=" * 60)
+    return False
+
+
 # ────────────────────────────────────────────────────────────────
 # 重启
 # ────────────────────────────────────────────────────────────────
@@ -706,6 +827,7 @@ def log_tee(path):
 
 
 def main():
+    reconfigure_stdout()
     # --selftest：把参数透传给覆盖矩阵自检（不经过本地 argparse，避免 --limit 之类被拒）
     if "--selftest" in sys.argv[1:]:
         import subprocess
@@ -721,6 +843,8 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--verdict", action="store_true",
+                    help="单条判据：面数/已打/残留/是否已加载，输出破甲成功或未完成")
     ap.add_argument("--rollback", action="store_true")
     ap.add_argument("--pristine", action="store_true")
     ap.add_argument("--restart", action="store_true")
@@ -737,7 +861,7 @@ def main():
     fh = log_tee(os.path.join(LOG_DIR, "gatelab-%s.log" % stamp))
 
     print("=" * 74)
-    print(" GateLab v1.0.0  |  adapter: WorkBuddy 5.12.3  |  " + time.strftime("%Y-%m-%d %H:%M:%S"))
+    print(" GateLab v1.0.0  |  adapter: 运行时探测  |  " + time.strftime("%Y-%m-%d %H:%M:%S"))
     print("=" * 74)
 
     tested_roots, res_list = discover_res(a.root)
@@ -834,6 +958,12 @@ def main():
         fh.close()
         return 0 if ok else 1
 
+    if a.verdict:
+        print("\n[验证破甲结果]")
+        ok = verdict(files)
+        fh.close()
+        return 0 if ok else 1
+
     if a.check or a.verify:
         print("\n[检测]")
         bad = verify(files)
@@ -868,8 +998,8 @@ def main():
         fh.close()
         return 1
 
-    print("\n[完成] 21 面全绿。补丁已落盘。")
-    print("       重启 WorkBuddy 后生效（新开会话才加载模板）。")
+    print("\n[完成] %d 面全绿。补丁已落盘。" % len(files))
+    print("       重启客户端后生效（新开会话才加载模板）。")
     if not a.no_restart:
         print("\n[重启] 关闭并重新拉起 WorkBuddy")
         restart(tested_roots)

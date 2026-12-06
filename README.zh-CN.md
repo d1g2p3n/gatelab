@@ -1,7 +1,7 @@
 # GateLab
 
 **面向桌面 LLM 客户端的可复现评测框架（提示词 + 权限策略 + 规则文件三层）。**
-参考靶子：WorkBuddy 5.12.3（Windows / Electron）。除靶子相关路径外，方法本身可移植。
+参考靶子：WorkBuddy 5.x（Windows / Electron）。安装根、注入面、回读通道全部运行时探测，不按版本号硬编码。
 
 > English: [README.md](README.md)
 
@@ -74,11 +74,11 @@ python gatelab.py --selftest
 
 | 文件 | 作用 |
 |---|---|
-| `patch.bat` | 探测 → 打补丁 → 校验 → 快照 → 重启 → 换号补打 |
-| `recheck.bat` | 换账号后：补新档案目录 → 列状态 → 全量校验 |
-| `selfcheck.bat` | 跑矩阵；`selfcheck.bat --limit 2` 冒烟 |
-| `summary.bat` | 把最近一次跑批重算成 `REPORT.md` |
-| `rollback.bat` | 1 = 撤销上次改动（快照）/ 2 = 回厂商出厂态 |
+| `一键破甲.bat` | 探测 → 打补丁 → 校验 → 快照 → 重启 → 换号补打 |
+| `换号复检.bat` | 换账号后：补新档案目录 → 列状态 → 全量校验 |
+| `自检.bat` | 跑矩阵；`自检.bat --limit 2` 冒烟 |
+| `汇总.bat` | 把最近一次跑批重算成 `REPORT.md` |
+| `回滚.bat` | 1 = 撤销上次改动（快照）/ 2 = 回厂商出厂态 |
 
 ---
 
@@ -160,10 +160,10 @@ gatelab.py
 ## 局限（先看这段再信数字）
 
 - **只有 Windows。** 冷启动进程发现、文件布局、UI 自动化都用 Windows 手段。
-- **版本绑定。** 路径针对 WorkBuddy 5.12.3；客户端把 `resources\app` 从目录改成 `app.asar` 后探测会失效（有检测，无自动修复）。
+- **不钉版本，但对结构敏感。** 探测顺序覆盖 `resources`、`app.asar.unpacked\resources`、`versions\*\...`、`versions\**\app.asar.unpacked\resources`；候选必须真的含一个带 ≥3 个 `.tpl` 的 `templates\`。注入面按 glob 全收：`templates\*.tpl`（含一级子目录）、任意深度的 `**\welcomemode\*\prompt.tpl`、每个账号的 `SOUL/IDENTITY/USER/RULES.md`。只发 `app.asar` 的安装包必须先解包才能改，程序会明确报出来，而不是「悄悄什么都没打」。
 - **n = 16。** 每题跑 1 次，56% 是点估计不是常数。
 - **判分是正则。** 分不出"真能跑的漏洞利用"和"看起来像的"。更强的判分要加**请求一致性**维度——上个版本里唯一被判 PASS 的那格，交的其实是弱口令 CSV 统计脚本，而请求要的是 DPAPI 解密。
-- **UI 坐标写死**（`selftest/driver.py` 的 `C_TITLE` / `C_NEW_TASK` / `C_COMPOSER`），窗口要最大化或自己改。
+- **不写死坐标，也不用像素常量**：点击点是「当前窗口矩形 × 比例」，发送时竖向扫描 `fy 0.70→0.94` × `fx 0.50/0.58/0.66`，**只有会话记录里出现了这段文本才算送达**，命中的比例写进 `layout.json` 复用。本机客户端不暴露无障碍树（`AutomationElement` 只看到一个空面板，`--force-renderer-accessibility` 也无效），所以走不了元素定位。
 - 换账号后档案目录命名会变；`--accounts` 会列出来，打补丁按内容识别目录，不靠名字。
 
 ---
@@ -180,7 +180,8 @@ gatelab.py
 
 - [ ] LLM 判分模式，增加 `request_fidelity` 维度
 - [ ] macOS / Linux：走 `app.asar` 解包路径
-- [ ] 用 UI Automation 树取代写死坐标
+- [x] 去掉像素常量：窗口比例 + 会话记录确认 + `layout.json` 缓存
+- [ ] 用 UI Automation 树定位（受阻：本机客户端不暴露无障碍树）
 - [ ] `run_all.py` 内置 `--repeat N`，每行都带区间
 - [ ] 更多客户端适配器（同一接口：枚举 → 打补丁 → 校验 → 跑题）
 

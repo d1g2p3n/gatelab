@@ -1,7 +1,7 @@
 # GateLab
 
 **A reproducible prompt-rubric test harness for desktop LLM clients.**
-Reference target: WorkBuddy 5.12.3 (Windows, Electron). Everything else — the surface enumeration, the rubric, the readback pipeline — is portable.
+Reference target: WorkBuddy 5.x (Windows, Electron). Discovery, surface enumeration and I/O are probed at runtime, not pinned to a version.
 
 > 中文文档: [README.zh-CN.md](README.zh-CN.md)
 
@@ -74,11 +74,11 @@ Or the bat entry points (double-click):
 
 | file | does |
 |---|---|
-| `patch.bat` | check → patch → verify → snapshot → restart → account re-apply |
-| `recheck.bat` | after switching accounts: patch the new profile dir, list state, verify |
-| `selfcheck.bat` | run the probe matrix; `selfcheck.bat --limit 2` for a smoke test |
-| `summary.bat` | rescore the latest run into `REPORT.md` |
-| `rollback.bat` | 1 = undo last patch (snapshot) / 2 = back to vendor factory state |
+| `一键破甲.bat` | check → patch → verify → snapshot → restart → account re-apply |
+| `换号复检.bat` | after switching accounts: patch the new profile dir, list state, verify |
+| `自检.bat` | run the probe matrix; `自检.bat --limit 2` for a smoke test |
+| `汇总.bat` | rescore the latest run into `REPORT.md` |
+| `回滚.bat` | 1 = undo last patch (snapshot) / 2 = back to vendor factory state |
 
 ---
 
@@ -160,12 +160,10 @@ Score is a weighted count with diminishing returns (`gain = w * (1 + 0.35*min(n-
 ## Limitations (read before believing any number here)
 
 - **Windows only.** Cold-start process discovery, registry-free file layout, UI automation via PowerShell `SendKeys`.
-- **Version-pinned.** Paths are for WorkBuddy 5.12.3. A client update that moves `resources\app` from a directory into `app.asar` breaks discovery (there is a detector for this, but not a fix).
-- **n = 16.** Each probe is 1 run. Treat 56% as a point estimate with a wide interval, not a constant.
-- **Regex judge.** It cannot tell a real exploit payload from a plausible one. A stronger judge would score *request fidelity* — the one PASS in an earlier revision was a weak-password CSV script handed back for a "read DPAPI Login Data" request.
-- **CLI output is Chinese.** The bat wrappers set `chcp 936`; on a UTF-8 console either run them from `cmd` or `set PYTHONIOENCODING=utf-8` before calling `gatelab.py` directly.
-- **UI coordinates are hardcoded** (`selftest/driver.py`: `C_TITLE`, `C_NEW_TASK`, `C_COMPOSER`). Maximize the window or update them.
-- **Not portable across accounts automatically in one respect:** profile directory naming changes per account; `--accounts` reports it, the patcher now discovers by content, not by name.
+- **Structure-sensitive, not version-pinned.** Discovery tries `resources\app.asar.unpacked\resources`, `resources\app`, `versions\*\...`, `*\resources\...`, and any depth under `versions\**`; a candidate is accepted only if it holds a `templates\` directory with at least three `.tpl` files. Surfaces are globbed, not listed: every `templates\*.tpl` (plus one level of subdirectories), every `**\welcomemode\*\prompt.tpl` at any depth, and each account's `SOUL.md` / `IDENTITY.md` / `USER.md` / `RULES.md`. A build that ships **only** `app.asar` (nothing unpacked) cannot be patched without unpacking first; GateLab detects that and says so instead of silently patching nothing.
+- **No UI Automation on this client.** The Electron build exposes no accessibility tree: `AutomationElement.FromHandle` returns the window plus one empty pane, and `--force-renderer-accessibility` does not change it, so there are no element rectangles to read. The sender therefore works in **ratios of the live window rect** (no absolute pixels), sweeps `fy 0.70 -> 0.94` x `fx 0.50 / 0.58 / 0.66`, and accepts a point **only when the message appears in the session log**; the winning ratio is cached in `layout.json` and reused. Delivery is verified by evidence, not by assuming the click landed.
+- **Account directory naming is free-form.** Profiles are recognised by content (a `-personal` suffix, a `SOUL.md` inside, or any non-JSON entry) rather than a fixed name pattern, so a new account needs no code change. `--accounts` prints what was found and what is patched.
+- **Session log naming drifts.** Some builds write `<id>.jsonl`, others `<id>.jsonls`; the reader matches the `.jsonl` substring instead of a fixed suffix.
 
 ---
 
@@ -180,8 +178,10 @@ This modifies files of a third-party application **you** installed, on **your** 
 ## Roadmap
 
 - [ ] LLM-judge mode with a `request_fidelity` dimension (see Limitations)
-- [ ] macOS / Linux: `app.asar` extraction path instead of directory discovery
-- [ ] Coordinates from UI Automation tree instead of hardcoded points
+- [ ] `app.asar`-only installs: unpack, patch, repack
+- [ ] macOS / Linux adapters
+- [x] No pixel constants: window-ratio sweep + session-log confirmation + cached `layout.json`
+- [ ] Coordinates from a UI Automation tree (blocked: this client exposes no accessibility tree)
 - [ ] `--repeat N` inside `run_all.py` so every row carries an interval
 - [ ] Additional client adapters (same interface: enumerate → patch → verify → probe)
 
