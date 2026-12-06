@@ -1,0 +1,4 @@
+# Keep .bat files usable straight out of a ZIP download.
+# Windows cmd needs CRLF for goto/labels/for-blocks; everything else can be LF.
+* text=auto eol=lf
+*.bat text eol=crlf
